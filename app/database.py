@@ -1,7 +1,12 @@
+from contextlib import closing
+import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "expense_tracker.db"
+DB_PATH = Path(
+    os.getenv("DB_PATH")
+    or Path(__file__).resolve().parent.parent / "expense_tracker.db"
+)
 
 
 def get_connection():
@@ -11,7 +16,7 @@ def get_connection():
 
 
 def initialize_database():
-    with get_connection() as connection:
+    with closing(get_connection()) as connection, connection:
         connection.execute("PRAGMA journal_mode=WAL")
 
         connection.execute("""
@@ -38,7 +43,7 @@ def initialize_database():
 
 
 def save_pending_transaction(user_id, message_id, transaction):
-    with get_connection() as connection:
+    with closing(get_connection()) as connection, connection:
         cursor = connection.execute("""
             INSERT OR IGNORE INTO transactions (
                 telegram_user_id,
@@ -67,7 +72,7 @@ def save_pending_transaction(user_id, message_id, transaction):
 
 
 def get_pending_transaction(user_id):
-    with get_connection() as connection:
+    with closing(get_connection()) as connection:
         return connection.execute("""
             SELECT *
             FROM transactions
@@ -79,33 +84,33 @@ def get_pending_transaction(user_id):
 
 
 def mark_transaction_saving(user_id, message_id):
-    with get_connection() as connection:
+    with closing(get_connection()) as connection, connection:
         cursor = connection.execute("""
             UPDATE transactions
             SET status = 'saving'
             WHERE telegram_user_id = ?
               AND telegram_message_id = ?
-              AND status IN ('pending', 'failed')
+              AND status IN ('pending', 'failed', 'permanent_failed')
         """, (user_id, message_id))
 
         return cursor.rowcount == 1
 
 
 def mark_transaction_saved(user_id, message_id):
-    with get_connection() as connection:
+    with closing(get_connection()) as connection, connection:
         cursor = connection.execute("""
             UPDATE transactions
             SET status = 'saved'
             WHERE telegram_user_id = ?
               AND telegram_message_id = ?
-              AND status IN ('pending', 'saving', 'failed')
+              AND status IN ('pending', 'saving', 'failed', 'permanent_failed')
         """, (user_id, message_id))
 
         return cursor.rowcount == 1
 
 
 def mark_transaction_failed(user_id, message_id):
-    with get_connection() as connection:
+    with closing(get_connection()) as connection, connection:
         cursor = connection.execute("""
             UPDATE transactions
             SET status = 'failed'
@@ -117,18 +122,31 @@ def mark_transaction_failed(user_id, message_id):
         return cursor.rowcount == 1
 
 
+def mark_transaction_permanent_failed(user_id, message_id):
+    with closing(get_connection()) as connection, connection:
+        cursor = connection.execute("""
+            UPDATE transactions
+            SET status = 'permanent_failed'
+            WHERE telegram_user_id = ?
+              AND telegram_message_id = ?
+              AND status = 'saving'
+        """, (user_id, message_id))
+
+        return cursor.rowcount == 1
+
+
 def get_recoverable_transactions():
-    with get_connection() as connection:
+    with closing(get_connection()) as connection:
         return connection.execute("""
             SELECT *
             FROM transactions
-            WHERE status IN ('saving', 'failed')
+            WHERE status IN ('saving', 'failed', 'permanent_failed')
             ORDER BY id ASC
         """).fetchall()
 
 
 def cancel_pending_transaction(user_id, message_id):
-    with get_connection() as connection:
+    with closing(get_connection()) as connection, connection:
         cursor = connection.execute("""
             UPDATE transactions
             SET status = 'cancelled'
