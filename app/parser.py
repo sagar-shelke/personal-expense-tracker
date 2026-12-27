@@ -66,12 +66,14 @@ MONTHS = {
 _MONTH = "|".join(sorted(MONTHS, key=len, reverse=True))
 
 DATE_PATTERN = re.compile(
-    r"\b(?:"
+    r"(?<![/\d])\b(?:"
     r"(?P<iso>\d{4}-\d{2}-\d{2})"
-    r"|(?P<d>\d{1,2})/(?P<m>\d{1,2})(?:/(?P<y>\d{4}))?"
+    r"|(?P<y_slash>\d{4})/(?P<m_slash>\d{1,2})/(?P<d_slash>\d{1,2})"
+    r"|(?P<d>\d{1,2})/(?P<m>\d{1,2})(?:/(?P<y>\d{4}|\d{2}))?"
     rf"|(?P<day>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<month>{_MONTH})(?:\s+(?P<year>20\d{{2}}))?"
+    rf"|(?P<month2>{_MONTH})\s+(?P<day2>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<year2>20\d{{2}}))?"
     r"|(?P<relative>today|yesterday)"
-    r")\b"
+    r")\b(?![/\d])"
 )
 
 # A number that is not glued to other letters or digits. A currency prefix,
@@ -82,7 +84,7 @@ AMOUNT_PATTERN = re.compile(
     r"(?P<currency>₹\s*|(?:rs\.?|inr)\s*)?"
     r"(?P<sign2>-)?"
     r"(?P<number>\d+(?:,\d+)*(?:\.\d+)?)"
-    r"(?P<k>k)?"
+    r"(?P<k>[ \t]*k\b)?"
     r"(?P<suffix>\s*(?:₹|(?:rs|inr|rupees?)\b))?"
     r"(?![\w]|[.,]\d)"
 )
@@ -128,11 +130,27 @@ def extract_date(text, today):
             found = today - timedelta(days=days)
         elif match["iso"]:
             found = date.fromisoformat(match["iso"])
+        elif match["y_slash"]:
+            found = date(
+                int(match["y_slash"]),
+                int(match["m_slash"]),
+                int(match["d_slash"]),
+            )
         else:
-            day = int(match["d"] or match["day"])
-            month = int(match["m"]) if match["m"] else MONTHS[match["month"]]
-            year = match["y"] or match["year"]
-            found = date(int(year) if year else today.year, month, day)
+            day = int(match["d"] or match["day"] or match["day2"])
+            month = (
+                int(match["m"])
+                if match["m"]
+                else MONTHS[match["month"] or match["month2"]]
+            )
+            year = match["y"] or match["year"] or match["year2"]
+            if year:
+                year_int = int(year)
+                if len(year) == 2:
+                    year_int += 2000
+            else:
+                year_int = today.year
+            found = date(year_int, month, day)
 
             # "30 dec" typed in January means last December.
             if not year and found > today:
