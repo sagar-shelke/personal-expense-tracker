@@ -16,6 +16,9 @@ def parse(message):
     ("spent 1,00,000 on rent", 100000),
     ("spent 100,000 on rent", 100000),
     ("spent 1.5k on shopping", 1500),
+    ("spent 1.5 k on shopping", 1500),
+    ("spent 1.5 k rs on shopping", 1500),
+    ("spent 250 kerala food", 250),
     ("spent rs.250 on food", 250),
     ("spent INR 250.50 on food", 250.5),
     ("spent 250 on food.", 250),
@@ -45,6 +48,8 @@ def test_amounts(message, amount):
     "spent money on food",
     "spent 50 on 31/02/2026",
     "spent 50 on 2026-12-05",
+    "spent 50 on 26/11/202",
+    "spent 50 on 2026/11/05/01",
 ])
 def test_rejects_unclear_input(message):
     assert "error" in parse(message)
@@ -56,6 +61,14 @@ def test_rejects_unclear_input(message):
     ("spent 50 on 5th november", "2026-11-05"),
     ("spent 50 on 30 dec", "2025-12-30"),
     ("spent 50 on 2026-11-01", "2026-11-01"),
+    ("spent ₹250 on 2026/11/05", "2026-11-05"),
+    ("spent 250 on 2026/11/05", "2026-11-05"),
+    ("spent ₹500 on 26/11/26", "2026-11-26"),
+    ("spent 500 on 05/11/25", "2025-11-05"),
+    ("spent ₹500 on nov 5", "2026-11-05"),
+    ("spent 50 on november 5th 2025", "2025-11-05"),
+    ("spent 50 on dec 30", "2025-12-30"),
+    ("spent 50 on nov 5, 2026", "2026-11-05"),
 ])
 def test_dates(message, expected):
     assert parse(message)["date"] == expected
