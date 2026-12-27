@@ -1,5 +1,6 @@
 
 import asyncio
+from contextlib import suppress
 import logging
 import os
 
@@ -14,7 +15,7 @@ from telegram.ext import (
 )
 
 from app.parser import parse_transaction
-from app.sheets import save_transaction
+from app.sheets import is_permanent_error, save_transaction
 from app.database import (
     initialize_database,
     save_pending_transaction,
@@ -22,6 +23,7 @@ from app.database import (
     mark_transaction_saving,
     mark_transaction_saved,
     mark_transaction_failed,
+    mark_transaction_permanent_failed,
     get_recoverable_transactions,
     cancel_pending_transaction,
 )
@@ -30,8 +32,23 @@ load_dotenv()
 
 AUTO_RETRY_SECONDS = 300
 
+
+def parse_allowed_user_id(raw):
+    value = (raw or "").strip()
+    if not value:
+        return 0
+    if not value.isdigit():
+        raise ValueError("TELEGRAM_ALLOWED_USER_ID must be a numeric user ID.")
+    return int(value)
+
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ALLOWED_USER_ID = int(os.getenv("TELEGRAM_ALLOWED_USER_ID", "0"))
+_RAW_ALLOWED_USER_ID = os.getenv("TELEGRAM_ALLOWED_USER_ID", "")
+ALLOWED_USER_ID = (
+    int(_RAW_ALLOWED_USER_ID.strip())
+    if _RAW_ALLOWED_USER_ID.strip().isdigit()
+    else 0
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -65,7 +82,15 @@ async def recover_transactions(application, rows=None):
     Returns the number of transactions recovered.
     """
 
-    recoverable = get_recoverable_transactions() if rows is None else rows
+    recoverable = (
+        [
+            row for row in get_recoverable_transactions()
+            if row["status"] in ("saving", "failed")
+            and row["telegram_user_id"] == ALLOWED_USER_ID
+        ]
+        if rows is None
+        else rows
+    )
     recovered = 0
 
     if not recoverable:
@@ -86,7 +111,7 @@ async def recover_transactions(application, rows=None):
 
         try:
             # A failed transaction must return to saving before retry.
-            if row["status"] == "failed":
+            if row["status"] in ("failed", "permanent_failed"):
                 marked = mark_transaction_saving(user_id, message_id)
 
                 if not marked:
@@ -122,25 +147,43 @@ async def recover_transactions(application, rows=None):
                 result["row"],
             )
 
-        except Exception:
-            mark_transaction_failed(user_id, message_id)
-
-            logger.exception(
-                "Recovery failed for transaction %s.",
-                transaction_id,
-            )
+        except Exception as error:
+            if is_permanent_error(error):
+                mark_transaction_permanent_failed(user_id, message_id)
+                logger.error(
+                    "Recovery stopped for transaction %s (needs attention): %s",
+                    transaction_id,
+                    error,
+                )
+            else:
+                mark_transaction_failed(user_id, message_id)
+                logger.exception(
+                    "Recovery failed for transaction %s.",
+                    transaction_id,
+                )
 
     return recovered
 
 
-async def retry_failed_periodically(application):
-    """Retry failed saves while the bot keeps running."""
+async def retry_failed_periodically(application, run_initial_recovery=False):
+    """Recover interrupted saves on startup and retry failed saves periodically."""
+
+    if run_initial_recovery:
+        try:
+            recovered = await recover_transactions(application)
+            if recovered:
+                await application.bot.send_message(
+                    chat_id=ALLOWED_USER_ID,
+                    text=f"✅ Recovered {recovered} interrupted transaction(s).",
+                )
+        except Exception:
+            logger.exception("Startup recovery failed.")
 
     while True:
         await asyncio.sleep(AUTO_RETRY_SECONDS)
 
         try:
-            # Skip 'saving' rows: those may still be in progress.
+            # Skip 'saving' and 'permanent_failed' rows.
             failed = [
                 row for row in get_recoverable_transactions()
                 if row["status"] == "failed"
@@ -163,10 +206,8 @@ async def retry_failed_periodically(application):
 
 
 async def on_startup(application):
-    await recover_transactions(application)
-
     application.bot_data["retry_task"] = asyncio.create_task(
-        retry_failed_periodically(application)
+        retry_failed_periodically(application, run_initial_recovery=True)
     )
 
 
@@ -175,6 +216,8 @@ async def on_stop(application):
 
     if task:
         task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 async def authorize(update: Update) -> bool:
@@ -225,13 +268,25 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     recoverable = get_recoverable_transactions()
-
-    await update.effective_message.reply_text(
-        "✅ Telegram bot is running!\n"
-        "ℹ️ Google Sheets is checked when you save.\n"
-        "✅ SQLite database initialized!\n"
-        f"🔄 Transactions requiring recovery: {len(recoverable)}"
+    saving_count = sum(1 for row in recoverable if row["status"] == "saving")
+    failed_count = sum(1 for row in recoverable if row["status"] == "failed")
+    permanent_count = sum(
+        1 for row in recoverable if row["status"] == "permanent_failed"
     )
+
+    lines = [
+        "✅ Telegram bot is running!",
+        "ℹ️ Google Sheets is checked when you save.",
+        "✅ SQLite database initialized!",
+        f"⏳ Active saves: {saving_count}",
+        f"🔄 Failed saves pending auto-retry: {failed_count}",
+    ]
+    if permanent_count:
+        lines.append(
+            f"🛑 Needs attention (auto-retry paused): {permanent_count}"
+        )
+
+    await update.effective_message.reply_text("\n".join(lines))
 
 
 async def retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -240,10 +295,11 @@ async def retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     user_id = update.effective_user.id
 
-    # Only failed saves: a 'saving' one may still be in progress.
+    # Retry failed and needs-attention saves; a 'saving' one may still be active.
     failed = [
         row for row in get_recoverable_transactions()
-        if row["status"] == "failed" and row["telegram_user_id"] == user_id
+        if row["status"] in ("failed", "permanent_failed")
+        and row["telegram_user_id"] == user_id
     ]
 
     if not failed:
@@ -257,11 +313,25 @@ async def retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     recovered = await recover_transactions(context.application, failed)
-
-    await update.effective_message.reply_text(
-        f"✅ Recovered: {recovered}\n"
-        f"⚠️ Not recovered: {len(failed) - recovered}"
+    target_ids = {row["telegram_message_id"] for row in failed}
+    still_permanent = sum(
+        1
+        for row in get_recoverable_transactions()
+        if row["telegram_user_id"] == user_id
+        and row["telegram_message_id"] in target_ids
+        and row["status"] == "permanent_failed"
     )
+
+    lines = [
+        f"✅ Recovered: {recovered}",
+        f"⚠️ Not recovered: {len(failed) - recovered}",
+    ]
+    if still_permanent:
+        lines.append(
+            f"🛑 Needs attention (auto-retry paused): {still_permanent}"
+        )
+
+    await update.effective_message.reply_text("\n".join(lines))
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -404,13 +474,34 @@ async def handle_confirmation(
                     "✅ Transaction saved successfully to Google Sheets!"
                 )
 
-            await update.effective_message.reply_text(
-                f"{message_text}\n"
-                f"📊 Google Sheets row: {result['row']}\n"
-                f"🆔 Transaction ID: {transaction_id}"
-            )
+            reply_lines = [
+                message_text,
+                f"📊 Google Sheets row: {result['row']}",
+                f"🆔 Transaction ID: {transaction_id}",
+            ]
+            if "rows_remaining" in result:
+                reply_lines.append(
+                    f"⚠️ Only {result['rows_remaining']} row(s) left before the table limit."
+                )
 
-        except Exception:
+            await update.effective_message.reply_text("\n".join(reply_lines))
+
+        except Exception as error:
+            if is_permanent_error(error):
+                mark_transaction_permanent_failed(user_id, message_id)
+                logger.error(
+                    "Permanent failure saving transaction %s: %s",
+                    transaction_id,
+                    error,
+                )
+                await update.effective_message.reply_text(
+                    "🛑 Could not save to Google Sheets:\n"
+                    f"{error}\n\n"
+                    "Auto-retry is paused for this transaction. "
+                    "Once fixed, send /retry."
+                )
+                return
+
             mark_transaction_failed(user_id, message_id)
 
             logger.exception(
@@ -456,8 +547,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    global ALLOWED_USER_ID
+
     if not TOKEN:
         raise ValueError("TELEGRAM_BOT_TOKEN is missing from .env")
+
+    ALLOWED_USER_ID = parse_allowed_user_id(
+        os.getenv("TELEGRAM_ALLOWED_USER_ID")
+    )
 
     if ALLOWED_USER_ID == 0:
         raise ValueError("TELEGRAM_ALLOWED_USER_ID is missing from .env")
@@ -467,6 +564,7 @@ def main():
     application = (
         Application.builder()
         .token(TOKEN)
+        .concurrent_updates(True)
         .post_init(on_startup)
         .post_stop(on_stop)
         .build()

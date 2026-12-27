@@ -81,9 +81,55 @@ def test_retry_after_uncertain_write_finds_existing_row(worksheet):
     assert worksheet.update.call_count == 1
 
 
-@pytest.mark.parametrize("code, attempts", [(429, 4), (403, 1)])
+@pytest.mark.parametrize("code, attempts", [(429, 4), (503, 4), (403, 1)])
 def test_gives_up(worksheet, code, attempts):
     worksheet.get.side_effect = api_error(code)
     with pytest.raises(APIError):
         sheets.save_transaction(TRANSACTION, "1-1")
     assert worksheet.get.call_count == attempts
+
+
+def test_is_permanent_error():
+    from gspread.exceptions import WorksheetNotFound
+
+    assert sheets.is_permanent_error(sheets.TableFullError("Table full"))
+    assert sheets.is_permanent_error(ValueError("Missing ID"))
+    assert sheets.is_permanent_error(WorksheetNotFound("Add Transactions"))
+    assert sheets.is_permanent_error(api_error(403))
+    assert sheets.is_permanent_error(api_error(404))
+    assert not sheets.is_permanent_error(RuntimeError("transient error"))
+    assert not sheets.is_permanent_error(api_error(429))
+    assert not sheets.is_permanent_error(api_error(503))
+    assert not sheets.is_permanent_error(TimeoutError("timed out"))
+
+
+def test_low_space_warning(worksheet):
+    worksheet.get.return_value = [HEADER] + [FILLED] * 460
+    result = sheets.save_transaction(TRANSACTION, "1-1")
+    assert result == {"status": "saved", "row": 462, "rows_remaining": 39}
+
+
+def test_worksheet_cache_reuses_and_resets(monkeypatch):
+    sheets.reset_worksheet_cache()
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/fake.json")
+    monkeypatch.setenv("GOOGLE_SHEET_ID", "sheet-1")
+
+    fake_ws = MagicMock()
+    fake_client = MagicMock()
+    fake_client.open_by_key.return_value.worksheet.return_value = fake_ws
+    authorize = MagicMock(return_value=fake_client)
+    from_file = MagicMock(return_value="creds")
+    monkeypatch.setattr(sheets.Credentials, "from_service_account_file", from_file)
+    monkeypatch.setattr(sheets.gspread, "authorize", authorize)
+
+    try:
+        assert sheets.get_worksheet() is fake_ws
+        assert sheets.get_worksheet() is fake_ws
+        assert from_file.call_count == 1
+        assert authorize.call_count == 1
+
+        sheets.reset_worksheet_cache()
+        assert sheets.get_worksheet() is fake_ws
+        assert from_file.call_count == 2
+    finally:
+        sheets.reset_worksheet_cache()
